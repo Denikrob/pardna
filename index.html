@@ -2357,7 +2357,7 @@ function OrgGenerate({submissions, goTo, openTheme, showAlert, theme}) {
   }, [approved.length]);
 
   const methodLabel = m => {
-    if (m === "organizer") return "Organizer (always Slot 1)";
+    if (m === "organizer") return "Organizer";
     if (m === "1st choice") return "Got their 1st choice ✦";
     if (m === "2nd choice") return "1st taken → got 2nd choice";
     if (m === "closest available") return "Both picks taken → closest open date";
@@ -2374,8 +2374,6 @@ function OrgGenerate({submissions, goTo, openTheme, showAlert, theme}) {
   const [selectedIdx, setSelectedIdx] = useState(null);
 
   const handleSlotTap = (i) => {
-    const a = result.assignments[i];
-    if (a.method === "organizer") return; // Slot 1 is locked
     if (selectedIdx === null) {
       setSelectedIdx(i);
     } else if (selectedIdx === i) {
@@ -2503,29 +2501,27 @@ function OrgGenerate({submissions, goTo, openTheme, showAlert, theme}) {
             <div className="resp-grid">
             {result.assignments.map((a, i) => {
               const isSelected = selectedIdx === i;
-              const isLocked = a.method === "organizer";
-              const isSwapTarget = selectedIdx !== null && !isSelected && !isLocked;
+              const isOrganizerSlot = a.method === "organizer";
+              const isSwapTarget = selectedIdx !== null && !isSelected;
               return (
               <div key={i} onClick={()=>handleSlotTap(i)}
                 style={{background:isSelected?"var(--accent-pale)":isSwapTarget?"var(--bg-mid)":"var(--surface)",borderRadius:16,padding:"14px 16px",
                   border:isSelected?"2px solid var(--primary)":isSwapTarget?"1.5px dashed var(--accent)":"1px solid var(--border)",
-                  marginBottom:9,position:"relative",overflow:"hidden",cursor:isLocked?"default":"pointer",
+                  marginBottom:9,position:"relative",overflow:"hidden",cursor:"pointer",
                   transition:"border 0.15s,background 0.15s"}}>
-                <div style={{position:"absolute",top:0,left:0,right:0,height:3,background:isLocked?"var(--shimmer)":isSelected?"var(--primary)":"transparent",borderRadius:"16px 16px 0 0"}}/>
+                <div style={{position:"absolute",top:0,left:0,right:0,height:3,background:isOrganizerSlot?"var(--shimmer)":isSelected?"var(--primary)":"transparent",borderRadius:"16px 16px 0 0"}}/>
                 <div style={{display:"flex",alignItems:"center",gap:12}}>
                   <div style={{width:40,height:40,borderRadius:12,display:"flex",alignItems:"center",justifyContent:"center",fontSize:15,fontWeight:700,flexShrink:0,
-                    background:isLocked?"var(--header-grad)":isSelected?"var(--primary)":"var(--bg-mid)",
-                    color:isLocked||isSelected?"white":"var(--text-soft)",fontFamily:"'Cormorant Garamond',serif"}}>{a.slotIndex+1}</div>
+                    background:isOrganizerSlot?"var(--header-grad)":isSelected?"var(--primary)":"var(--bg-mid)",
+                    color:isOrganizerSlot||isSelected?"white":"var(--text-soft)",fontFamily:"'Cormorant Garamond',serif"}}>{a.slotIndex+1}</div>
                   <div style={{flex:1}}>
                     <div style={{fontFamily:"'Cormorant Garamond',serif",fontSize:16,fontWeight:600,color:"var(--text)"}}>{a.name}</div>
                     <div style={{fontSize:11,color:"var(--text-soft)",marginTop:2,fontFamily:"'Jost',sans-serif"}}>{DL[a.slotIndex]} · {a.pay}</div>
                   </div>
                   <div style={{textAlign:"right",flexShrink:0}}>
-                    {isLocked
-                      ? <div style={{fontSize:10,fontWeight:600,color:"var(--gold)",fontFamily:"'Jost',sans-serif"}}>🔒 Organizer</div>
-                      : isSelected
-                        ? <div style={{fontSize:11,fontWeight:700,color:"var(--primary)",fontFamily:"'Jost',sans-serif"}}>Selected ✦</div>
-                        : <div style={{fontSize:10,fontWeight:600,color:methodColor(a.method),fontFamily:"'Jost',sans-serif"}}>{a.method}</div>
+                    {isSelected
+                      ? <div style={{fontSize:11,fontWeight:700,color:"var(--primary)",fontFamily:"'Jost',sans-serif"}}>Selected ✦</div>
+                      : <div style={{fontSize:10,fontWeight:600,color:methodColor(a.method),fontFamily:"'Jost',sans-serif"}}>{isOrganizerSlot ? "Organizer" : a.method}</div>
                     }
                   </div>
                 </div>
