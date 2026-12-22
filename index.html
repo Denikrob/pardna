@@ -59,13 +59,12 @@ function computeOpenRound(dates) {
   return dates.length - 1;
 }
 const _CYCLE_DATES = ["Oct 10, 2025","Oct 24, 2025","Nov 07, 2025","Nov 21, 2025","Dec 05, 2025","Dec 19, 2025","Jan 02, 2026","Jan 16, 2026","Jan 30, 2026","Feb 13, 2026","Feb 27, 2026","Mar 13, 2026","Mar 27, 2026","Apr 10, 2026","Apr 24, 2026","May 08, 2026","May 22, 2026","Jun 05, 2026","Jun 19, 2026"];
-const _OPEN_ROUND = computeOpenRound(_CYCLE_DATES);
 const INITIAL_GROUP = {
   id:"seed_local",
   name:"Harvest Table", organizer:"AR", handAmount:100,
   frequency:"Bi-weekly", startDate:"Oct 10, 2025", endDate:"Jun 19, 2026",
   dates:_CYCLE_DATES,
-  paidThrough:Math.max(0,_OPEN_ROUND-1), openRound:_OPEN_ROUND,
+  paidThrough:9, openRound:10,
   memberCount:19,
 };
 
@@ -124,11 +123,9 @@ let _createdGroups = [];
 function saveCreatedGroup(group) {
   _createdGroups.push(group);
   const localId = `local_${Date.now()}`;
-  // Compute these up front — without them, the Edit screen shows "Round NaN"
-  // until the database round-trip happens to fill them in.
-  const openRound = computeOpenRound(group.dates);
-  const paidThrough = Math.max(0, openRound - 1);
-  const newGroup = { ...group, id: localId, memberCount: 0, status: "active", openRound, paidThrough };
+  // A new circle starts with no payouts sent. Set it up front so the Edit
+  // screen never shows "Round NaN" while the database insert is in flight.
+  const newGroup = { ...group, id: localId, memberCount: 0, status: "active", openRound: 0, paidThrough: -1 };
   _state = { ..._state, groups: [newGroup, ..._state.groups], group: newGroup, activeGroupId: localId, members: [], paymentOverrides: {}, submissions: [] };
   notify();
   if (SUPABASE_AVAILABLE) {
@@ -167,11 +164,70 @@ function notify() { _listeners.forEach(fn => fn({..._state})); }
 function getState() { return {..._state}; }
 function subscribe(fn) { _listeners.add(fn); return () => _listeners.delete(fn); }
 
+// ─── ROUND PROGRESS ──────────────────────────────────────────────────────────
+// The current round moves forward ONLY when the organizer confirms that the
+// round's recipient was paid out. Dates are labels; they never advance it.
+//   paidThrough = index of the last round whose payout was sent (-1 = none)
+//   openRound   = the round now collecting (paidThrough + 1, capped at last)
+function roundState(g) {
+  const total = (g.dates || []).length;
+  let pt = Number(g.paidThrough);
+  if (!Number.isFinite(pt)) pt = -1;
+  pt = Math.max(-1, Math.min(pt, total - 1));
+  const openRound = Math.max(0, Math.min(pt + 1, total - 1));
+  return { paidThrough: pt, openRound, cycleComplete: total > 0 && pt >= total - 1 };
+}
+
 // Derived values (computed from current state)
 function getGroup() {
   const g = _state.group;
-  const openRound = computeOpenRound(g.dates);
-  return { ...g, openRound, paidThrough: Math.max(0, openRound - 1) };
+  return { ...g, ...roundState(g) };
+}
+
+// Organizer confirms the current round's recipient has been paid. Closes the
+// round and opens the next one, so the Collected count starts fresh.
+function markPayoutSent() {
+  const { paidThrough, cycleComplete } = roundState(_state.group);
+  if (cycleComplete) return;
+  setPaidThrough(paidThrough + 1);
+}
+
+// Sets how many payouts have been sent (used by the Edit screen to correct
+// or undo). Accepts -1 (none sent) up to the last round index.
+function setPaidThrough(pt) {
+  const total = (_state.group.dates || []).length;
+  const clamped = Math.max(-1, Math.min(pt, total - 1));
+  const openRound = Math.max(0, Math.min(clamped + 1, total - 1));
+  _state = { ..._state, group: { ..._state.group, paidThrough: clamped, openRound },
+    groups: _state.groups.map(g => g.id === _state.activeGroupId ? { ...g, paidThrough: clamped, openRound } : g) };
+  notify();
+  persistGroup();
+}
+
+// One-time switch-over for circles that ran under the old date-driven rounds.
+// Their stored progress may be stale, so pick a starting point from the data:
+// the earliest round (up to today's date) that still has someone unpaid. Runs
+// on the organizer's device, only moves progress forward, and only once per
+// circle per device.
+function migrateRoundProgress() {
+  if (!SUPABASE_AVAILABLE || !_dbReady) return;
+  const g = _state.group;
+  if (!g || !g.id || String(g.id).startsWith("local_") || g.id === "seed_local") return;
+  const key = `pardna_rounds_v2_${g.id}`;
+  if (localStorage.getItem(key)) return;
+  const members = _state.members;
+  if (!members.length) return; // wait until this circle's members are loaded
+  const dates = g.dates || [];
+  if (!dates.length) return;
+  const dateRound = computeOpenRound(dates);
+  let candidateOpen = dateRound;
+  for (let r = 0; r <= dateRound; r++) {
+    const someoneUnpaid = members.some(m => m.pi !== r && !isPaid(m.id, r));
+    if (someoneUnpaid) { candidateOpen = r; break; }
+  }
+  localStorage.setItem(key, "1");
+  const candidatePT = candidateOpen - 1;
+  if (candidatePT > roundState(g).paidThrough) setPaidThrough(candidatePT);
 }
 function getGroups() { return _state.groups; }
 function getTotalHands() { return _state.members.length; }
@@ -417,6 +473,20 @@ function setupRealtimeSubscriptions() {
       if (_membersByGroupId[_dbGroupId]) {
         _membersByGroupId[_dbGroupId] = _state.members;
       }
+      notify();
+    })
+
+    // ── Group: organizer marked a payout sent → everyone's round moves on ──
+    // (Only fires if the groups table is in Supabase's realtime publication;
+    // otherwise members simply see the new round on their next page load.)
+    .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'groups',
+        filter: `id=eq.${_dbGroupId}` }, (payload) => {
+      const row = payload.new;
+      if (!row || row.id !== _dbGroupId) return;
+      const changes = { paidThrough: row.paid_through, openRound: row.open_round };
+      _state = { ..._state,
+        group: _state.group.id === row.id ? { ..._state.group, ...changes } : _state.group,
+        groups: _state.groups.map(g => g.id === row.id ? { ...g, ...changes } : g) };
       notify();
     })
 
@@ -1210,8 +1280,7 @@ function OrganizerApp({theme, changeTheme, showAlert}) {
   const [showTheme, setShowTheme] = useState(false);
   const goToEditSection = (sec) => { setEditInitialSection(sec); setScreen("edit"); };
   const pending = submissions.filter(s=>s.status==="pending");
-  const PAID_THROUGH = getGroup().paidThrough;
-  const OPEN_ROUND   = getGroup().openRound;
+  useEffect(() => { migrateRoundProgress(); }, [activeGroupId, members]);
 
   return (
     <div>
@@ -1287,8 +1356,13 @@ function OrgHome({members, pending, submissions, groups, switchGroup, goTo, open
         <div style={{margin:"10px var(--pad) 0",background:"var(--surface)",border:"1px solid var(--border)",borderRadius:16,padding:"13px 16px",display:"flex",alignItems:"center",gap:12}}>
           <div style={{width:36,height:36,borderRadius:10,background:"var(--accent-pale)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:17,flexShrink:0}}>🔔</div>
           <div>
-            <div style={{fontSize:13,fontWeight:500,color:"var(--primary)"}}>Round {OPEN_ROUND+1} opens {(getGroup().dates[OPEN_ROUND]||"").replace(/, \d{4}/,"")}</div>
-            <div style={{fontSize:11,color:"var(--text-soft)",marginTop:2}}>Payout to {nextMember?.name} · ${getPotValue().toLocaleString()} pot</div>
+            {getGroup().cycleComplete ? <>
+              <div style={{fontSize:13,fontWeight:500,color:"var(--primary)"}}>Cycle complete</div>
+              <div style={{fontSize:11,color:"var(--text-soft)",marginTop:2}}>All {getGroup().dates.length} payouts sent</div>
+            </> : <>
+              <div style={{fontSize:13,fontWeight:500,color:"var(--primary)"}}>Round {OPEN_ROUND+1} · due {(getGroup().dates[OPEN_ROUND]||"").replace(/, \d{4}/,"")}</div>
+              <div style={{fontSize:11,color:"var(--text-soft)",marginTop:2}}>Payout to {nextMember?.name} · ${getPotValue().toLocaleString()} pot</div>
+            </>}
           </div>
         </div>
       ) : (
@@ -1306,10 +1380,9 @@ function OrgHome({members, pending, submissions, groups, switchGroup, goTo, open
         <div style={{fontSize:10,fontWeight:600,letterSpacing:"2.5px",textTransform:"uppercase",color:"var(--text-soft)",marginBottom:13}}>Your Circles</div>
         {activeGroups.map(g => {
           const isActive = g.id === getGroup().id;
-          const gRound = computeOpenRound(g.dates||[]);
-          const gPaidThrough = Math.max(0, gRound - 1);
+          const gRounds = roundState(g);
           const gTotal = (g.dates||[]).length;
-          const gPct = gTotal ? Math.round((gPaidThrough / gTotal) * 100) : 0;
+          const gPct = gTotal ? Math.round(((gRounds.paidThrough + 1) / gTotal) * 100) : 0;
           return (
             <div key={g.id} onClick={()=>{ if(isActive){goTo("grid");}else{switchGroup(g.id);showAlert("Switched to "+g.name);} }}
               style={{background:isActive?"var(--card-bg)":"var(--surface)",borderRadius:20,padding:"16px 18px",border:isActive?"1px solid var(--border)":"1.5px dashed var(--border)",cursor:"pointer",position:"relative",overflow:"hidden",marginBottom:12,opacity:isActive?1:0.85}}>
@@ -1333,7 +1406,7 @@ function OrgHome({members, pending, submissions, groups, switchGroup, goTo, open
                 <div style={{marginTop:12,height:4,background:"var(--bg-mid)",borderRadius:4,overflow:"hidden"}}>
                   <div style={{height:"100%",borderRadius:4,background:"var(--shimmer)",width:`${gPct}%`}}/>
                 </div>
-                <div style={{fontSize:10,color:"var(--text-soft)",marginTop:5,textAlign:"right"}}>Round {gPaidThrough+1} of {gTotal} — {gPct}%</div>
+                <div style={{fontSize:10,color:"var(--text-soft)",marginTop:5,textAlign:"right"}}>{gRounds.cycleComplete ? `All ${gTotal} payouts sent` : `Round ${gRounds.openRound+1} of ${gTotal}`} — {gPct}%</div>
                 <div style={{display:"flex",marginTop:14,paddingTop:14,borderTop:"1px solid var(--border)"}}>
                   {[[gTotal,"Total hands"],["$"+(g.handAmount||0).toLocaleString(),"Pot / round"],["$"+((gTotal*(g.handAmount||0))).toLocaleString(),"Full cycle"]].map(([v,l],i)=>(
                     <div key={i} style={{flex:1}}>
@@ -1417,8 +1490,9 @@ function OrgGrid({members, goTo, openTheme, showAlert, theme}) {
   const [showReminders, setShowReminders] = useState(false);
   const [editBulk, setEditBulk] = useState(null);
   const [editIndividual, setEditIndividual] = useState({});
-  const PAID_THROUGH = getGroup().paidThrough;
+  const [confirmPayout, setConfirmPayout] = useState(false);
   const OPEN_ROUND   = getGroup().openRound;
+  const CYCLE_DONE   = getGroup().cycleComplete;
   const [isDragging, setIsDragging] = useState(false);
   const [dragValue, setDragValue] = useState(null);
   // Mouse drag-to-fill toggles cells on pointerdown, so onClick must skip
@@ -1460,7 +1534,7 @@ function OrgGrid({members, goTo, openTheme, showAlert, theme}) {
         <div style={{position:"absolute",width:220,height:220,borderRadius:"50%",background:"radial-gradient(circle,rgba(201,144,106,0.18) 0%,transparent 70%)",top:-60,right:-60}}/>
         <div onClick={()=>goTo("home")} style={{display:"inline-flex",alignItems:"center",gap:6,fontSize:12,fontWeight:500,color:"rgba(255,255,255,0.55)",cursor:"pointer",marginBottom:14,position:"relative"}}>← Back</div>
         <div style={{display:"inline-flex",alignItems:"center",gap:7,background:"rgba(255,255,255,0.1)",border:"1px solid rgba(255,255,255,0.18)",borderRadius:20,padding:"5px 13px",fontSize:11,color:"var(--gold-light)",marginBottom:10,position:"relative",fontWeight:500}}>
-          <div style={{width:6,height:6,borderRadius:"50%",background:"#7FD4A8"}}/>Round {PAID_THROUGH+1} of {getTotalHands()} · Open now
+          <div style={{width:6,height:6,borderRadius:"50%",background:"#7FD4A8"}}/>{CYCLE_DONE ? `Cycle complete · ${getGroup().dates.length} payouts sent` : `Round ${OPEN_ROUND+1} of ${getGroup().dates.length} · Open now`}
         </div>
         <div style={{fontFamily:"'Cormorant Garamond',serif",fontSize:28,fontWeight:600,color:"white",lineHeight:1.1,position:"relative"}}>Track <em style={{color:"var(--gold-light)"}}>{getGroup().name}</em></div>
         <div style={{fontSize:12,color:"rgba(255,255,255,0.45)",marginTop:5,fontWeight:300,position:"relative"}}>${getGroup().handAmount}/hand · {getTotalHands()} hands · {getGroup().frequency}</div>
@@ -1493,14 +1567,43 @@ function OrgGrid({members, goTo, openTheme, showAlert, theme}) {
         );
       })()}
 
-      <div style={{margin:"14px var(--pad) 0",background:"var(--surface)",border:"1px solid var(--border)",borderRadius:16,padding:"14px 16px",display:"flex",alignItems:"center",gap:12}}>
+      <div style={{margin:"14px var(--pad) 0",background:"var(--surface)",border:"1px solid var(--border)",borderRadius:16,padding:"14px 16px",display:"flex",alignItems:"center",gap:12,flexWrap:"wrap"}}>
         <div style={{width:40,height:40,borderRadius:12,background:"var(--header-grad)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:18,flexShrink:0}}>{theme==="rosegold"?"🌹":"💰"}</div>
-        <div>
-          <div style={{fontFamily:"'Cormorant Garamond',serif",fontSize:16,fontWeight:600,color:"var(--text)"}}>Next: {nextMember?.name}</div>
-          <div style={{fontSize:11,color:"var(--text-soft)",marginTop:2}}>{getDateLabels()[getGroup().openRound]} · ${getPotValue().toLocaleString()} payout</div>
+        <div style={{flex:1,minWidth:120}}>
+          <div style={{fontFamily:"'Cormorant Garamond',serif",fontSize:16,fontWeight:600,color:"var(--text)"}}>{CYCLE_DONE ? "All payouts sent ✦" : `Next: ${nextMember?.name || "Open slot"}`}</div>
+          <div style={{fontSize:11,color:"var(--text-soft)",marginTop:2}}>{CYCLE_DONE ? "This cycle is complete" : `Round ${OPEN_ROUND+1} · ${getDateLabels()[OPEN_ROUND]} · $${getPotValue().toLocaleString()} payout`}</div>
         </div>
-        <button onClick={()=>{setShowReminders(!showReminders);if(!showReminders){setEditBulk(bulkReminder);setEditIndividual({});}}} style={{marginLeft:"auto",background:"var(--primary)",color:"white",border:"none",borderRadius:10,padding:"8px 13px",fontFamily:"'Jost',sans-serif",fontSize:11,fontWeight:600,cursor:"pointer",flexShrink:0}}>{showReminders?"Close":"Remind All"}</button>
+        <div style={{display:"flex",gap:6,marginLeft:"auto",flexShrink:0}}>
+          {!CYCLE_DONE && getTotalHands()>0 && <button onClick={()=>setConfirmPayout(true)} style={{background:"var(--green)",color:"white",border:"none",borderRadius:10,padding:"8px 13px",fontFamily:"'Jost',sans-serif",fontSize:11,fontWeight:600,cursor:"pointer"}}>Mark Paid Out</button>}
+          <button onClick={()=>{setShowReminders(!showReminders);if(!showReminders){setEditBulk(bulkReminder);setEditIndividual({});}}} style={{background:"var(--primary)",color:"white",border:"none",borderRadius:10,padding:"8px 13px",fontFamily:"'Jost',sans-serif",fontSize:11,fontWeight:600,cursor:"pointer"}}>{showReminders?"Close":"Remind All"}</button>
+        </div>
       </div>
+
+      {/* Confirm payout — closes the round and resets the Collected count */}
+      {confirmPayout && (()=>{
+        const collectedHands = members.filter(m=>isPaid(m.id,OPEN_ROUND)).length;
+        const short = getTotalHands() - collectedHands;
+        return (
+          <div onClick={()=>setConfirmPayout(false)} style={{position:"fixed",inset:0,zIndex:999,background:"rgba(0,0,0,0.7)",backdropFilter:"blur(8px)",display:"flex",alignItems:"center",justifyContent:"center",padding:"0 28px"}}>
+            <div onClick={e=>e.stopPropagation()} style={{background:"var(--surface)",borderRadius:24,padding:"28px 24px",width:"100%",maxWidth:360,border:"1px solid var(--border)",boxShadow:"0 24px 64px rgba(0,0,0,0.4)"}}>
+              <div style={{fontFamily:"'Cormorant Garamond',serif",fontSize:24,fontWeight:600,color:"var(--text)",marginBottom:8}}>Mark Round {OPEN_ROUND+1} paid out?</div>
+              <div style={{fontSize:12,color:"var(--text-soft)",marginBottom:14,fontFamily:"'Jost',sans-serif",lineHeight:1.6}}>
+                Confirm that <strong style={{color:"var(--primary)"}}>{nextMember?.name || "the recipient"}</strong> received the ${getPotValue().toLocaleString()} payout. Round {OPEN_ROUND+1} will close{OPEN_ROUND+1 < getGroup().dates.length ? ` and Round ${OPEN_ROUND+2} opens with Collected starting at $0` : " and the cycle will be complete"}. Payment checkmarks stay as they are.
+              </div>
+              {short>0 && (
+                <div style={{fontSize:11,color:"var(--accent)",background:"var(--accent-pale)",borderRadius:10,padding:"9px 12px",marginBottom:14,fontFamily:"'Jost',sans-serif",lineHeight:1.5}}>
+                  Heads up: {short} of {getTotalHands()} hands are not marked paid for this round. You can still mark them later in the tracker.
+                </div>
+              )}
+              <div style={{fontSize:10,color:"var(--text-soft)",marginBottom:16,fontFamily:"'Jost',sans-serif"}}>Tapped by mistake later? Fix it under Edit → Details → Payouts sent.</div>
+              <div style={{display:"flex",gap:10}}>
+                <button onClick={()=>setConfirmPayout(false)} style={{flex:1,padding:"12px",borderRadius:12,border:"1.5px solid var(--border)",background:"transparent",color:"var(--text-soft)",fontFamily:"'Jost',sans-serif",fontSize:13,fontWeight:500,cursor:"pointer"}}>Cancel</button>
+                <button onClick={()=>{const r=OPEN_ROUND+1;markPayoutSent();setConfirmPayout(false);setActiveRound(null);setShowReminders(false);showAlert(`Round ${r} paid out ✦`);}} style={{flex:2,padding:"12px",borderRadius:12,border:"none",background:"var(--green)",color:"white",fontFamily:"'Cormorant Garamond',serif",fontSize:16,fontWeight:600,cursor:"pointer"}}>Yes, paid out</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Reminder Panel */}
       {showReminders && (
@@ -1950,7 +2053,8 @@ function OrgSetup({goTo, openTheme, showAlert, theme}) {
 // ─── GROUP EDIT SCREEN ────────────────────────────────────────────────────────
 function OrgEdit({goTo, openTheme, showAlert, theme, initialSection}) {
   const store = useStore();
-  const { members, group } = store;
+  const { members } = store;
+  const group = { ...store.group, ...roundState(store.group) };
   const [section, setSection] = useState(initialSection || "details"); // details | members | rounds
   const [editingMember, setEditingMember] = useState(null);
   const [showAddMember, setShowAddMember] = useState(initialSection === "members");
@@ -1965,7 +2069,6 @@ function OrgEdit({goTo, openTheme, showAlert, theme, initialSection}) {
   const [eAmount, setEAmount] = useState(String(group.handAmount));
   const [eFreq, setEFreq] = useState(group.frequency.toLowerCase());
   const [ePaid, setEPaid] = useState(group.paidThrough);
-  const [eOpen, setEOpen] = useState(group.openRound);
   const [detailsDirty, setDetailsDirty] = useState(false);
 
   const markDirty = () => setDetailsDirty(true);
@@ -1975,12 +2078,10 @@ function OrgEdit({goTo, openTheme, showAlert, theme, initialSection}) {
     if (eName !== group.name) changes.name = eName;
     if (Number(eAmount) !== group.handAmount && Number(eAmount) > 0) changes.handAmount = Number(eAmount);
     if (eFreq !== group.frequency.toLowerCase()) changes.frequency = eFreq.charAt(0).toUpperCase() + eFreq.slice(1);
-    if (ePaid !== group.paidThrough) changes.paidThrough = ePaid;
-    if (eOpen !== group.openRound) changes.openRound = eOpen;
-    if (Object.keys(changes).length > 0) {
-      updateGroup(changes);
-      showAlert("Group details saved ✦");
-    }
+    const roundsChanged = ePaid !== group.paidThrough;
+    if (Object.keys(changes).length > 0) updateGroup(changes);
+    if (roundsChanged) setPaidThrough(ePaid);
+    if (Object.keys(changes).length > 0 || roundsChanged) showAlert("Group details saved ✦");
     setDetailsDirty(false);
   };
 
@@ -2094,27 +2195,18 @@ function OrgEdit({goTo, openTheme, showAlert, theme, initialSection}) {
             </div>
 
             <div style={{marginBottom:16}}>
-              {fieldLabel("Current round (paid through)")}
+              {fieldLabel("Payouts sent")}
               <div style={{display:"flex",alignItems:"center",gap:12}}>
-                <div onClick={()=>{if(ePaid>0){setEPaid(p=>p-1);markDirty();}}} style={{width:38,height:38,borderRadius:10,border:"1.5px solid var(--border)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:18,cursor:"pointer",background:"var(--bg)",color:"var(--text)",fontWeight:600,userSelect:"none"}}>−</div>
+                <div onClick={()=>{if(ePaid>-1){setEPaid(p=>p-1);markDirty();}}} style={{width:38,height:38,borderRadius:10,border:"1.5px solid var(--border)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:18,cursor:"pointer",background:"var(--bg)",color:"var(--text)",fontWeight:600,userSelect:"none"}}>−</div>
                 <div style={{flex:1,textAlign:"center"}}>
                   <div style={{fontFamily:"'Cormorant Garamond',serif",fontSize:32,fontWeight:700,color:"var(--primary)",lineHeight:1}}>{ePaid + 1}</div>
-                  <div style={{fontSize:9,color:"var(--text-soft)",marginTop:2,fontFamily:"'Jost',sans-serif"}}>of {group.dates.length} rounds paid</div>
+                  <div style={{fontSize:9,color:"var(--text-soft)",marginTop:2,fontFamily:"'Jost',sans-serif"}}>
+                    of {group.dates.length} paid out · {ePaid >= group.dates.length-1 ? "cycle complete" : `Round ${ePaid+2} open · ${DL[ePaid+1] || "—"}`}
+                  </div>
                 </div>
                 <div onClick={()=>{if(ePaid<group.dates.length-1){setEPaid(p=>p+1);markDirty();}}} style={{width:38,height:38,borderRadius:10,border:"1.5px solid var(--border)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:18,cursor:"pointer",background:"var(--bg)",color:"var(--text)",fontWeight:600,userSelect:"none"}}>+</div>
               </div>
-            </div>
-
-            <div style={{marginBottom:16}}>
-              {fieldLabel("Open round")}
-              <div style={{display:"flex",alignItems:"center",gap:12}}>
-                <div onClick={()=>{if(eOpen>0){setEOpen(p=>p-1);markDirty();}}} style={{width:38,height:38,borderRadius:10,border:"1.5px solid var(--border)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:18,cursor:"pointer",background:"var(--bg)",color:"var(--text)",fontWeight:600,userSelect:"none"}}>−</div>
-                <div style={{flex:1,textAlign:"center"}}>
-                  <div style={{fontFamily:"'Cormorant Garamond',serif",fontSize:32,fontWeight:700,color:"var(--gold)",lineHeight:1}}>{eOpen + 1}</div>
-                  <div style={{fontSize:9,color:"var(--text-soft)",marginTop:2,fontFamily:"'Jost',sans-serif"}}>Round {eOpen + 1} · {DL[eOpen] || "—"}</div>
-                </div>
-                <div onClick={()=>{if(eOpen<group.dates.length-1){setEOpen(p=>p+1);markDirty();}}} style={{width:38,height:38,borderRadius:10,border:"1.5px solid var(--border)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:18,cursor:"pointer",background:"var(--bg)",color:"var(--text)",fontWeight:600,userSelect:"none"}}>+</div>
-              </div>
+              <div style={{fontSize:10,color:"var(--text-soft)",marginTop:6,fontFamily:"'Jost',sans-serif",lineHeight:1.5}}>The round only moves forward when you mark a payout sent. Use this to correct or undo.</div>
             </div>
 
             {detailsDirty && (
@@ -2941,13 +3033,13 @@ function MemberApp({theme, changeTheme, showAlert, goToOnboard, memberId, setMem
         })}
       </div>
 
-      {/* Open round banner */}
-      {isPayoutNow ? (
+      {/* Open round banner (hidden once every payout in the cycle is sent) */}
+      {getGroup().cycleComplete ? null : isPayoutNow ? (
         <div style={{margin:"14px var(--pad) 0",borderRadius:18,padding:"16px 18px",display:"flex",alignItems:"center",gap:14,border:"1.5px solid var(--green)",background:"var(--surface)"}}>
           <div style={{width:44,height:44,borderRadius:13,display:"flex",alignItems:"center",justifyContent:"center",fontSize:20,flexShrink:0,background:"var(--green-bg)"}}>{payoutIcon}</div>
           <div>
             <div style={{fontFamily:"'Cormorant Garamond',serif",fontSize:17,fontWeight:600,color:"var(--text)"}}>Your payout round!</div>
-            <div style={{fontSize:11,color:"var(--text-soft)",marginTop:2,fontFamily:"'Jost',sans-serif"}}>Feb 27 · ${getPotValue().toLocaleString()} coming to you</div>
+            <div style={{fontSize:11,color:"var(--text-soft)",marginTop:2,fontFamily:"'Jost',sans-serif"}}>{getDateLabels()[OPEN_ROUND]} · ${getPotValue().toLocaleString()} coming to you</div>
           </div>
           <div style={{marginLeft:"auto",fontFamily:"'Cormorant Garamond',serif",fontSize:22,fontWeight:700,color:"var(--green)",flexShrink:0}}>${getPotValue().toLocaleString()}</div>
         </div>
@@ -2975,16 +3067,19 @@ function MemberApp({theme, changeTheme, showAlert, goToOnboard, memberId, setMem
             const isPayoutSlot = !!payoutHand;
             const paidHands = myHands.filter(h=>isPaid(h.id, di)).length;
             const paid = paidHands === myHands.length;
-            const status = isPayoutSlot?"payout":di<OPEN_ROUND?"paid":di===OPEN_ROUND?(paid?"paid":"open"):"upcoming";
+            // "Paid" comes only from the organizer's checkmark — never from the date.
+            const status = isPayoutSlot?"payout":paid?"paid":di<OPEN_ROUND?"pastdue":di===OPEN_ROUND?"open":"upcoming";
+            const partial = multi&&paidHands>0 ? ` · ${paidHands} of ${myHands.length} hands paid` : "";
             const statusLabel = isPayoutSlot?(multi?`Your payout 🎉 · Hand ${myHands.indexOf(payoutHand)+1}`:"Your payout 🎉")
               :status==="paid"?"Paid"
-              :status==="open"?(multi&&paidHands>0?`Due now · ${paidHands} of ${myHands.length} hands paid`:"Due now")
+              :status==="pastdue"?`Not yet received${partial}`
+              :status==="open"?`Due now${partial}`
               :"Upcoming";
             const amountLabel = isPayoutSlot?`+$${getPotValue().toLocaleString()}`:`-$${duePerRound}`;
-            const amountColor = isPayoutSlot?"var(--green)":status==="paid"?"var(--text-soft)":status==="open"?"var(--primary)":"var(--text-soft)";
-            const rowBg = isPayoutSlot?"var(--accent-pale)":status==="open"?"var(--surface)":"var(--surface)";
-            const borderColor = isPayoutSlot?"var(--accent)":status==="open"?"var(--gold)":"var(--border)";
-            const iconBg = isPayoutSlot?"var(--header-grad)":status==="paid"?"var(--green-bg)":status==="open"?"var(--accent-pale)":"var(--bg-mid)";
+            const amountColor = isPayoutSlot?"var(--green)":status==="paid"?"var(--text-soft)":(status==="open"||status==="pastdue")?"var(--primary)":"var(--text-soft)";
+            const rowBg = isPayoutSlot?"var(--accent-pale)":"var(--surface)";
+            const borderColor = isPayoutSlot?"var(--accent)":status==="open"?"var(--gold)":status==="pastdue"?"var(--accent)":"var(--border)";
+            const iconBg = isPayoutSlot?"var(--header-grad)":status==="paid"?"var(--green-bg)":(status==="open"||status==="pastdue")?"var(--accent-pale)":"var(--bg-mid)";
             const iconColor = isPayoutSlot?"white":status==="paid"?"var(--green)":"var(--text-soft)";
             const iconContent = isPayoutSlot?payoutIcon:status==="paid"||paid?"✓":di+1;
             return (
