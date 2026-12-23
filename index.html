@@ -1424,7 +1424,7 @@ function OrgHome({members, pending, submissions, groups, switchGroup, goTo, open
                   <span style={{fontSize:11,fontWeight:600,color:"var(--primary)",fontFamily:"'Jost',sans-serif",letterSpacing:"0.04em"}}>Copy Invite Link</span>
                 </div>
               </>}
-              {!isActive && <div style={{fontSize:11,color:"var(--text-soft)",marginTop:8}}>{g.memberCount||0} members · Round {gPaidThrough+1} of {gTotal}</div>}
+              {!isActive && <div style={{fontSize:11,color:"var(--text-soft)",marginTop:8}}>{g.memberCount||0} members · {gRounds.cycleComplete ? `All ${gTotal} payouts sent` : `Round ${gRounds.openRound+1} of ${gTotal}`}</div>}
             </div>
           );
         })}
